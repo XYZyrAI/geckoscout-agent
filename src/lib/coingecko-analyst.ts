@@ -55,12 +55,38 @@ export interface NewsArticle {
   updated_at: number;
   news_site: string;
   thumb_2x?: string;
+  related_coin_ids?: string[];
 }
 
 export interface NewsResponse {
   data: NewsArticle[];
   count?: number;
   page?: number;
+}
+
+export interface TrendingCategory {
+  id: number | string;
+  name: string;
+  coins_count: number;
+  market_cap_1h_change?: number;
+  market_cap_change_24h?: number;
+  volume_24h?: number;
+}
+
+export interface TrendingSearchCoin {
+  id: string;
+  coin_id: number;
+  name: string;
+  symbol: string;
+  market_cap_rank: number | null;
+  thumb: string;
+  price_usd?: number | null;
+  price_change_24h_pct?: number | null;
+}
+
+export interface TrendingSearchSummary {
+  coins: TrendingSearchCoin[];
+  categories: TrendingCategory[];
 }
 
 export interface PoolTransactionWindow {
@@ -144,6 +170,7 @@ export interface EnrichedSolanaPool {
   baseTokenSymbol: string;
   baseTokenName: string;
   baseTokenImage: string | null;
+  baseTokenDecimals: number;
   coingeckoCoinId: string | null;
   priceUsd: number;
   fdvUsd: number | null;
@@ -234,6 +261,39 @@ export interface OhlcvCandle {
   volume: number;
 }
 
+export interface TopHolderEntry {
+  rank: number;
+  address: string;
+  label: string | null;
+  uiAmount: number;
+  pctOfSupply: number;
+  valueUsd: number | null;
+}
+
+export interface TopHoldersConcentration {
+  mint: string;
+  source: 'coingecko-onchain' | 'solana-rpc';
+  lastUpdatedAt?: string | null;
+  totalSupplyUi: number;
+  top1HolderPct: number;
+  top5HoldersPct: number;
+  top10HoldersPct: number;
+  largestAccounts: TopHolderEntry[];
+}
+
+export interface OnchainPoolTrade {
+  id: string;
+  txHash: string;
+  makerAddress: string;
+  kind: 'buy' | 'sell';
+  blockNumber: number;
+  timestamp: string;
+  volumeUsd: number;
+  fromTokenAmount: number;
+  toTokenAmount: number;
+  isAnomalous: boolean;
+}
+
 export class CoinGeckoApiError extends Error {
   status: number;
   code: 'MISSING_KEY' | 'RATE_LIMITED' | 'UNAUTHORIZED' | 'UPSTREAM_ERROR';
@@ -267,6 +327,66 @@ function toNullableNumber(val: string | number | null | undefined): number | nul
   if (val === null || val === undefined || val === '') return null;
   const parsed = typeof val === 'number' ? val : Number(val);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+interface RawNewsEntry {
+  id?: string | number;
+  title?: string;
+  description?: string;
+  author?: string;
+  url?: string;
+  updated_at?: number | string;
+  posted_at?: string | number;
+  news_site?: string;
+  source_name?: string;
+  thumb_2x?: string;
+  image?: string;
+  related_coin_ids?: string[];
+}
+
+export function normalizeNewsResponse(raw: unknown): NewsResponse {
+  const list: RawNewsEntry[] = Array.isArray(raw)
+    ? (raw as RawNewsEntry[])
+    : Array.isArray((raw as { data?: unknown })?.data)
+      ? ((raw as { data: RawNewsEntry[] }).data ?? [])
+      : [];
+
+  const articles: NewsArticle[] = list
+    .filter((item) => Boolean(item && item.title && item.url))
+    .map((item, idx) => {
+      let unixSec = Math.floor(Date.now() / 1000);
+      if (typeof item.updated_at === 'number') {
+        unixSec = item.updated_at > 10_000_000_000 ? Math.floor(item.updated_at / 1000) : item.updated_at;
+      } else if (typeof item.posted_at === 'string') {
+        const parsed = Date.parse(item.posted_at);
+        if (Number.isFinite(parsed)) unixSec = Math.floor(parsed / 1000);
+      } else if (typeof item.posted_at === 'number') {
+        unixSec = item.posted_at;
+      }
+
+      const related = Array.isArray(item.related_coin_ids)
+        ? item.related_coin_ids.filter(Boolean)
+        : [];
+
+      const fallbackDesc =
+        related.length > 0
+          ? `Related assets: ${related.slice(0, 4).join(', ')}`
+          : `Market intelligence via ${item.source_name ?? item.news_site ?? 'CoinGecko Wire'}`;
+
+      return {
+        id: String(item.id ?? `${item.url}-${idx}`),
+        title: String(item.title ?? ''),
+        description: String(item.description || fallbackDesc),
+        author: String(item.author ?? ''),
+        url: String(item.url ?? ''),
+        updated_at: unixSec,
+        news_site: String(item.source_name ?? item.news_site ?? 'CoinGecko'),
+        thumb_2x: item.image ?? item.thumb_2x ?? undefined,
+        related_coin_ids: related,
+      };
+    });
+
+  return { data: articles, count: articles.length };
 }
 
 export class CoinGeckoAnalystClient {
@@ -322,7 +442,7 @@ export class CoinGeckoAnalystClient {
     }
 
     let lastError: CoinGeckoApiError | null = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const response = await fetch(url.toString(), {
         headers: {
           accept: 'application/json',
@@ -345,8 +465,8 @@ export class CoinGeckoAnalystClient {
           429,
           'RATE_LIMITED'
         );
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 800));
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
           continue;
         }
         throw lastError;
@@ -396,6 +516,17 @@ export class CoinGeckoAnalystClient {
     return normalizeSolanaPools(raw);
   }
 
+  public async searchSolanaPools(query: string, page = 1): Promise<EnrichedSolanaPool[]> {
+    const clean = query.trim();
+    if (!clean) return [];
+    const raw = await this.request<OnchainPoolsResponse>(
+      '/onchain/search/pools',
+      { query: clean, network: 'solana', include: 'base_token,quote_token,dex', page },
+      30_000
+    );
+    return normalizeSolanaPools(raw);
+  }
+
   public async getTopGainersLosers(
     duration: '1h' | '24h' | '7d' = '24h',
     topCoins: '300' | '500' | '1000' | 'all' = 'all'
@@ -412,7 +543,67 @@ export class CoinGeckoAnalystClient {
   }
 
   public async getNews(page = 1): Promise<NewsResponse> {
-    return this.request<NewsResponse>('/news', { page }, 120_000);
+    const raw = await this.request<unknown>('/news', { page }, 90_000);
+    return normalizeNewsResponse(raw);
+  }
+
+  public async getTrendingSearch(): Promise<TrendingSearchSummary> {
+    const raw = await this.request<{
+      coins?: Array<{
+        item?: {
+          id: string;
+          coin_id: number;
+          name: string;
+          symbol: string;
+          market_cap_rank: number | null;
+          thumb: string;
+          data?: {
+            price?: number;
+            price_change_percentage_24h?: { usd?: number };
+          };
+        };
+      }>;
+      categories?: Array<{
+        id: number | string;
+        name: string;
+        coins_count: number;
+        data?: {
+          market_cap_1h_change?: number;
+          market_cap_change_percentage_24h?: { usd?: number };
+          total_volume?: number;
+        };
+      }>;
+    }>('/search/trending', {}, 120_000);
+
+    const coins: TrendingSearchCoin[] = (raw.coins ?? [])
+      .map((c) => c.item)
+      .filter((i): i is NonNullable<typeof i> => Boolean(i))
+      .slice(0, 10)
+      .map((item) => ({
+        id: item.id,
+        coin_id: item.coin_id,
+        name: item.name,
+        symbol: item.symbol,
+        market_cap_rank: item.market_cap_rank ?? null,
+        thumb: item.thumb,
+        price_usd: toNullableNumber(item.data?.price),
+        price_change_24h_pct: toNullableNumber(
+          item.data?.price_change_percentage_24h?.usd
+        ),
+      }));
+
+    const categories: TrendingCategory[] = (raw.categories ?? [])
+      .slice(0, 8)
+      .map((cat) => ({
+        id: cat.id,
+        name: cat.name,
+        coins_count: cat.coins_count,
+        market_cap_1h_change: cat.data?.market_cap_1h_change,
+        market_cap_change_24h: cat.data?.market_cap_change_percentage_24h?.usd,
+        volume_24h: cat.data?.total_volume,
+      }));
+
+    return { coins, categories };
   }
 
   public async getSolanaTokensMulti(
@@ -438,6 +629,109 @@ export class CoinGeckoAnalystClient {
       60_000
     );
     return raw.data?.attributes ?? null;
+  }
+
+  public async getSolanaTopHolders(
+    mintAddress: string
+  ): Promise<TopHoldersConcentration | null> {
+    const raw = await this.request<{
+      data?: {
+        attributes?: {
+          last_updated_at?: string;
+          holders?: Array<{
+            rank?: number;
+            address?: string;
+            label?: string | null;
+            amount?: string | number;
+            percentage?: string | number;
+            value?: string | number | null;
+          }>;
+        };
+      };
+    }>(
+      `/onchain/networks/solana/tokens/${encodeURIComponent(mintAddress)}/top_holders`,
+      { holders: 15 },
+      60_000
+    );
+
+    const holders = raw.data?.attributes?.holders ?? [];
+    if (holders.length === 0) return null;
+
+    const accounts: TopHolderEntry[] = holders.slice(0, 10).map((h, idx) => ({
+      rank: h.rank ?? idx + 1,
+      address: String(h.address ?? ''),
+      label: h.label ?? null,
+      uiAmount: toNumber(h.amount),
+      pctOfSupply: Number(Math.min(100, toNumber(h.percentage)).toFixed(2)),
+      valueUsd: toNullableNumber(h.value),
+    }));
+
+    const sumPct = (count: number) =>
+      Number(
+        Math.min(
+          100,
+          accounts.slice(0, count).reduce((acc, item) => acc + item.pctOfSupply, 0)
+        ).toFixed(2)
+      );
+
+    const top1 = accounts[0];
+    const estimatedTotalSupply =
+      top1 && top1.pctOfSupply > 0
+        ? (top1.uiAmount / top1.pctOfSupply) * 100
+        : 0;
+
+    return {
+      mint: mintAddress,
+      source: 'coingecko-onchain',
+      lastUpdatedAt: raw.data?.attributes?.last_updated_at ?? null,
+      totalSupplyUi: estimatedTotalSupply,
+      top1HolderPct: sumPct(1),
+      top5HoldersPct: sumPct(5),
+      top10HoldersPct: sumPct(10),
+      largestAccounts: accounts,
+    };
+  }
+
+  public async getSolanaPoolTrades(
+    poolAddress: string,
+    limit = 15
+  ): Promise<OnchainPoolTrade[]> {
+    const raw = await this.request<{
+      data?: Array<{
+        id: string;
+        attributes?: {
+          block_number?: number;
+          block_timestamp?: string;
+          tx_hash?: string;
+          tx_from_address?: string;
+          kind?: string;
+          from_token_amount?: string;
+          to_token_amount?: string;
+          volume_in_usd?: string;
+          is_anomalous?: boolean;
+        };
+      }>;
+    }>(
+      `/onchain/networks/solana/pools/${encodeURIComponent(poolAddress)}/trades`,
+      {},
+      20_000
+    );
+
+    return (raw.data ?? []).slice(0, limit).map((item) => {
+      const a = item.attributes ?? {};
+      return {
+        id: item.id,
+        txHash: String(a.tx_hash ?? ''),
+        makerAddress: String(a.tx_from_address ?? ''),
+        kind: a.kind === 'sell' ? 'sell' : 'buy',
+        blockNumber: a.block_number ?? 0,
+        timestamp: String(a.block_timestamp ?? ''),
+        volumeUsd: toNumber(a.volume_in_usd),
+        fromTokenAmount: toNumber(a.from_token_amount),
+        toTokenAmount: toNumber(a.to_token_amount),
+        isAnomalous: Boolean(a.is_anomalous),
+      };
+    });
   }
 
   public async getSolanaPoolOhlcv(
@@ -502,6 +796,7 @@ export function normalizeSolanaPools(
       baseTokenSymbol: baseToken?.attributes.symbol ?? fallbackSymbol,
       baseTokenName: baseToken?.attributes.name ?? fallbackSymbol,
       baseTokenImage: baseToken?.attributes.image_url ?? null,
+      baseTokenDecimals: baseToken?.attributes.decimals ?? 6,
       coingeckoCoinId: baseToken?.attributes.coingecko_coin_id ?? null,
       priceUsd: toNumber(attr.base_token_price_usd),
       fdvUsd: toNullableNumber(attr.fdv_usd),
